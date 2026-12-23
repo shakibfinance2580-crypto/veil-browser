@@ -45,7 +45,7 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
-  "description": "Veil \u2014 a privacy-focused desktop browser. One browser. Multiple profiles. More control.",
+  "description": "Veil — a privacy-focused desktop browser. One browser. Multiple profiles. More control.",
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
@@ -75,5 +75,5 @@
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
     "e2e": "npm run build && node scripts/e2e.mjs"
   },
-  "version": "0.2.1"
+  "version": "0.3.0"
 }

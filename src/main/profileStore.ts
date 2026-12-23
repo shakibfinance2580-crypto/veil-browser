@@ -13,12 +13,21 @@
 // encryption is unavailable the password is dropped entirely — it is never
 // written in plaintext — and hasPassword is set false so the UI can say so.
 
-import { randomUUID } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { safeStorage } from 'electron';
 
-import { createProfileRecord, isValidProfileId, pruneHistory } from '../core/store';
+import {
+  cleanGroup,
+  cleanNotes,
+  cleanStartupUrl,
+  cleanTags,
+  createProfileRecord,
+  isValidProfileId,
+  pruneHistory,
+  sanitizeFingerprint,
+} from '../core/store';
 import {
   Bookmark,
   DEFAULT_PRIVACY,
@@ -41,6 +50,9 @@ export interface StoredData {
   downloads: DownloadState[];
   theme: 'dark' | 'light';
   licenseToken?: string;
+  /** v0.3 local automation API settings (token never leaves this machine). */
+  apiToken?: string;
+  apiEnabled?: boolean;
 }
 
 const DATA_FILE = 'veil-data.json';
@@ -57,6 +69,12 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
+const API_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+export function generateApiToken(): string {
+  return randomBytes(24).toString('hex');
+}
+
 function defaultData(): StoredData {
   const profile = createProfileRecord('Personal', '●', '#6d5df6', randomUUID(), Date.now());
   return {
@@ -66,6 +84,8 @@ function defaultData(): StoredData {
     bookmarks: [],
     downloads: [],
     theme: 'dark',
+    apiToken: generateApiToken(),
+    apiEnabled: false,
   };
 }
 
@@ -145,6 +165,20 @@ function normalizeProfile(raw: unknown): StoredProfile | null {
   if (typeof raw.downloadDir === 'string' && raw.downloadDir.trim()) {
     profile.downloadDir = raw.downloadDir;
   }
+  // v0.3 migration: old profiles get group/tags/notes/fingerprint defaults
+  // (fingerprint seed = profile id, stable across restarts).
+  profile.group = cleanGroup(raw.group) ?? 'Default';
+  profile.tags = cleanTags(raw.tags) ?? [];
+  profile.notes = cleanNotes(raw.notes) ?? '';
+  profile.fingerprint = sanitizeFingerprint(raw.fingerprint, raw.id as string);
+  profile.startupUrl = cleanStartupUrl(raw.startupUrl);
+  if (
+    typeof raw.lastOpenedAt === 'number' &&
+    Number.isFinite(raw.lastOpenedAt) &&
+    raw.lastOpenedAt >= 0
+  ) {
+    profile.lastOpenedAt = Math.floor(raw.lastOpenedAt);
+  }
   return profile;
 }
 
@@ -188,6 +222,34 @@ export class ProfileStore {
 
   getProfile(profileId: string): StoredProfile | undefined {
     return this._data.profiles.find((p) => p.id === profileId);
+  }
+
+  /** Local automation API token, generated+persisted on first use. */
+  get apiToken(): string {
+    if (!this._data.apiToken || !API_TOKEN_RE.test(this._data.apiToken)) {
+      this._data.apiToken = generateApiToken();
+      this.save();
+    }
+    return this._data.apiToken;
+  }
+
+  get apiEnabled(): boolean {
+    return this._data.apiEnabled === true;
+  }
+
+  setApiEnabled(enabled: boolean): void {
+    this._data.apiEnabled = enabled;
+    // Ensure a token exists before the server can be started.
+    if (!this._data.apiToken || !API_TOKEN_RE.test(this._data.apiToken)) {
+      this._data.apiToken = generateApiToken();
+    }
+    this.save();
+  }
+
+  regenerateApiToken(): string {
+    this._data.apiToken = generateApiToken();
+    this.save();
+    return this._data.apiToken;
   }
 
   /**
@@ -287,10 +349,22 @@ export class ProfileStore {
         parsed.licenseToken.length <= 4096
           ? parsed.licenseToken
           : undefined,
+      apiToken:
+        typeof parsed.apiToken === 'string' && API_TOKEN_RE.test(parsed.apiToken)
+          ? parsed.apiToken
+          : generateApiToken(),
+      apiEnabled: parsed.apiEnabled === true,
     };
 
-    // Scrub any plaintext password found on disk right away (encrypt or drop).
-    if (profiles.some((p) => p.proxy.password)) this.save();
+    // Persist migration (new profile fields / API token) and scrub any
+    // plaintext password found on disk right away (encrypt or drop).
+    const migrated =
+      typeof parsed.apiToken !== 'string' ||
+      !API_TOKEN_RE.test(parsed.apiToken) ||
+      (parsed.profiles as unknown[]).some(
+        (p) => isRecord(p) && (!isRecord(p.fingerprint) || typeof p.group !== 'string' || !Array.isArray(p.tags)),
+      );
+    if (migrated || profiles.some((p) => p.proxy.password)) this.save();
     return this._data;
   }
 

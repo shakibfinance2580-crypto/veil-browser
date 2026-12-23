@@ -112,6 +112,7 @@ function Shell(): React.JSX.Element {
   const toastTimer = useRef<number | undefined>(undefined);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !onboardingDone());
   const [onboardingStep, setOnboardingStep] = useState(0);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((message: string, kind: 'info' | 'error' = 'info') => {
@@ -289,6 +290,22 @@ function Shell(): React.JSX.Element {
   return (
     <div className="app" style={{ display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' }}>
       <div ref={chromeRef} className="chrome" style={{ flex: '0 0 auto' }}>
+        {/* ---------------- Update banner ---------------- */}
+        {state.updateAvailable && dismissedUpdate !== state.updateAvailable.version && (
+          <div className="update-banner" role="status"
+            style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 12px', fontSize: 13, background: 'var(--accent-soft)', borderBottom: '1px solid var(--border)' }}>
+            <span style={{ flex: 1, minWidth: 0 }}>
+              Veil Browser <strong>v{state.updateAvailable.version}</strong> available
+            </span>
+            <button className="update-banner-download"
+              onClick={() => { if (state.updateAvailable) void veil.openExternal(state.updateAvailable.url); }}>
+              Download
+            </button>
+            <button className="update-banner-dismiss" aria-label="Dismiss update notice"
+              onClick={() => setDismissedUpdate(state.updateAvailable?.version ?? null)}
+              style={{ flex: '0 0 auto' }}>×</button>
+          </div>
+        )}
         {/* ---------------- Tab bar ---------------- */}
         <div className="tabbar" role="tablist" aria-label="Tabs"
           style={{ display: 'flex', alignItems: 'flex-end', gap: 4, padding: '6px 8px 0', overflowX: 'auto' }}>

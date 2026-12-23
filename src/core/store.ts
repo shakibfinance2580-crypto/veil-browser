@@ -7,6 +7,8 @@ import {
   Bookmark,
   DEFAULT_PRIVACY,
   DEFAULT_PROXY,
+  defaultFingerprintConfig,
+  FingerprintConfig,
   HistoryEntry,
   PrivacyConfig,
   Profile,
@@ -15,8 +17,14 @@ import {
 
 export const DEFAULT_PROFILE_COLOR = '#6d5df6';
 export const DEFAULT_PROFILE_ICON = '●';
+export const DEFAULT_PROFILE_GROUP = 'Default';
 export const MAX_PROFILE_NAME_LENGTH = 40;
 export const MAX_PROFILE_ICON_LENGTH = 2;
+export const MAX_PROFILE_GROUP_LENGTH = 60;
+export const MAX_PROFILE_TAGS = 20;
+export const MAX_PROFILE_TAG_LENGTH = 32;
+export const MAX_PROFILE_NOTES_LENGTH = 2000;
+export const MAX_STARTUP_URL_LENGTH = 2048;
 export const DEFAULT_HISTORY_LIMIT = 1000;
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
@@ -71,6 +79,115 @@ function cleanColor(color: unknown): string | undefined {
   return HEX_COLOR_RE.test(trimmed) ? trimmed.toLowerCase() : undefined;
 }
 
+export function cleanGroup(group: unknown): string | undefined {
+  if (typeof group !== 'string') return undefined;
+  const trimmed = Array.from(group.trim()).slice(0, MAX_PROFILE_GROUP_LENGTH).join('').trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_PROFILE_GROUP;
+}
+
+export function cleanTags(tags: unknown): string[] | undefined {
+  if (!Array.isArray(tags)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tag of tags) {
+    if (typeof tag !== 'string') continue;
+    const cleaned = Array.from(tag.trim()).slice(0, MAX_PROFILE_TAG_LENGTH).join('').trim();
+    const key = cleaned.toLowerCase();
+    if (!cleaned || seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= MAX_PROFILE_TAGS) break;
+  }
+  return out;
+}
+
+export function cleanNotes(notes: unknown): string | undefined {
+  if (typeof notes !== 'string') return undefined;
+  return Array.from(notes).slice(0, MAX_PROFILE_NOTES_LENGTH).join('');
+}
+
+/** Startup URL: http(s) only; empty/invalid clears to undefined. */
+export function cleanStartupUrl(url: unknown): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  const trimmed = url.trim().slice(0, MAX_STARTUP_URL_LENGTH);
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function clampInt(v: unknown, min: number, max: number, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v)
+    ? Math.min(max, Math.max(min, Math.round(v)))
+    : fallback;
+}
+
+function cleanShortString(v: unknown, max: number, fallback: string): string {
+  return typeof v === 'string' ? v.trim().slice(0, max) : fallback;
+}
+
+function isValidTimezone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whitelist-sanitize a fingerprint config. Missing/invalid fields fall back
+ * to the neutral default for `fallbackSeed` (the profile id), so migrated
+ * profiles always end up with a complete, stable config.
+ */
+export function sanitizeFingerprint(
+  input: unknown,
+  fallbackSeed: string,
+): FingerprintConfig {
+  const dflt = defaultFingerprintConfig(fallbackSeed);
+  if (!input || typeof input !== 'object') return dflt;
+  const src = input as Record<string, unknown>;
+
+  const seed =
+    typeof src.seed === 'string' && src.seed.trim()
+      ? src.seed.trim().slice(0, 128)
+      : dflt.seed;
+  const language = cleanShortString(src.language, 35, dflt.language) || dflt.language;
+  let languages = dflt.languages;
+  if (Array.isArray(src.languages)) {
+    const cleaned = cleanTags(
+      src.languages.filter((l): l is string => typeof l === 'string').map((l) => l.slice(0, 35)),
+    );
+    if (cleaned && cleaned.length > 0) languages = cleaned.slice(0, 10);
+  }
+  const timezoneRaw = cleanShortString(src.timezone, 64, dflt.timezone);
+  const deviceMemory =
+    typeof src.deviceMemory === 'number' && Number.isFinite(src.deviceMemory)
+      ? Math.min(64, Math.max(0.25, src.deviceMemory))
+      : dflt.deviceMemory;
+
+  return {
+    seed,
+    userAgent: cleanShortString(src.userAgent, 512, ''),
+    platform: cleanShortString(src.platform, 64, dflt.platform) || dflt.platform,
+    language,
+    languages,
+    timezone: isValidTimezone(timezoneRaw) ? timezoneRaw : dflt.timezone,
+    screenWidth: clampInt(src.screenWidth, 320, 7680, dflt.screenWidth),
+    screenHeight: clampInt(src.screenHeight, 240, 4320, dflt.screenHeight),
+    hardwareConcurrency: clampInt(src.hardwareConcurrency, 1, 64, dflt.hardwareConcurrency),
+    deviceMemory,
+    maxTouchPoints: clampInt(src.maxTouchPoints, 0, 10, dflt.maxTouchPoints),
+    canvasNoise: typeof src.canvasNoise === 'boolean' ? src.canvasNoise : dflt.canvasNoise,
+    webglVendor: cleanShortString(src.webglVendor, 128, ''),
+    webglRenderer: cleanShortString(src.webglRenderer, 128, ''),
+    audioNoise: typeof src.audioNoise === 'boolean' ? src.audioNoise : dflt.audioNoise,
+  };
+}
+
 /** Build a new profile record with deep-copied default privacy/proxy config. */
 export function createProfileRecord(
   name: string,
@@ -90,6 +207,10 @@ export function createProfileRecord(
     createdAt: now,
     privacy: clonePrivacy(DEFAULT_PRIVACY),
     proxy: cloneProxy(DEFAULT_PROXY),
+    group: DEFAULT_PROFILE_GROUP,
+    tags: [],
+    notes: '',
+    fingerprint: defaultFingerprintConfig(id),
   };
 }
 
@@ -169,6 +290,38 @@ export function sanitizeProfilePatch(patch: Partial<Profile>): Partial<Profile> 
   if (typeof patch.downloadDir === 'string') {
     const dir = patch.downloadDir.trim();
     out.downloadDir = dir.length > 0 ? dir : undefined;
+  }
+
+  // v0.3 fields
+  const group = cleanGroup(patch.group);
+  if (group !== undefined) out.group = group;
+
+  const tags = cleanTags(patch.tags);
+  if (tags !== undefined) out.tags = tags;
+
+  const notes = cleanNotes(patch.notes);
+  if (notes !== undefined) out.notes = notes;
+
+  if (patch.fingerprint && typeof patch.fingerprint === 'object') {
+    // Seed fallback: keep the supplied seed if valid, else a neutral seed;
+    // main may re-seed from the profile id when merging.
+    const fpSeed =
+      typeof patch.fingerprint.seed === 'string' && patch.fingerprint.seed.trim()
+        ? patch.fingerprint.seed.trim()
+        : 'veil';
+    out.fingerprint = sanitizeFingerprint(patch.fingerprint, fpSeed);
+  }
+
+  if (typeof patch.startupUrl === 'string') {
+    out.startupUrl = cleanStartupUrl(patch.startupUrl);
+  }
+
+  if (
+    typeof patch.lastOpenedAt === 'number' &&
+    Number.isFinite(patch.lastOpenedAt) &&
+    patch.lastOpenedAt >= 0
+  ) {
+    out.lastOpenedAt = Math.floor(patch.lastOpenedAt);
   }
 
   return out;

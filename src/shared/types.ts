@@ -31,6 +31,24 @@ export interface PrivacyConfig {
   permissions: Record<string, 'allow' | 'deny' | 'ask'>; // media, geolocation, notifications, midi, pointerLock, fullscreen, openExternal
 }
 
+export interface FingerprintConfig {
+  seed: string; // stable per profile, drives noise
+  userAgent: string; // '' = default
+  platform: string; // navigator.platform e.g. Win32 / MacIntel / Linux x86_64
+  language: string; // e.g. en-US
+  languages: string[]; // navigator.languages
+  timezone: string; // IANA e.g. Asia/Dhaka (Intl spoof via injection)
+  screenWidth: number;
+  screenHeight: number;
+  hardwareConcurrency: number; // navigator.hardwareConcurrency
+  deviceMemory: number; // navigator.deviceMemory (GB)
+  maxTouchPoints: number;
+  canvasNoise: boolean;
+  webglVendor: string; // '' = real
+  webglRenderer: string; // '' = real
+  audioNoise: boolean;
+}
+
 export interface Profile {
   id: string;
   name: string;
@@ -40,6 +58,19 @@ export interface Profile {
   privacy: PrivacyConfig;
   proxy: ProxyConfig;
   downloadDir?: string;
+  // v0.3 AdsPower-style fields (optional for backward compat with old data)
+  group?: string;
+  tags?: string[];
+  notes?: string;
+  fingerprint?: FingerprintConfig;
+  lastOpenedAt?: number;
+  startupUrl?: string;
+}
+
+export interface ApiServerStatus {
+  enabled: boolean;
+  port: number;
+  token: string;
 }
 
 export interface TabState {
@@ -92,6 +123,9 @@ export interface AppState {
   versions: { app: string; electron: string; chrome: string; node: string };
   proxyStatus: Record<string, { ok: boolean | null; message: string; checkedAt?: number }>;
   blockedTrackers: Record<string, number>; // profileId -> count this session
+  apiServer: ApiServerStatus;
+  /** Set by main's GitHub release check when a newer version is published. */
+  updateAvailable?: { version: string; url: string } | null;
 }
 
 /** IPC surface exposed by preload as window.veil. Renderer agents code against this. */
@@ -123,6 +157,13 @@ export interface VeilApi {
   openExternal(url: string): Promise<void>;
   setChromeHeight(px: number): Promise<void>; // renderer reports toolbar height so main can position WebContentsView
   newWindow(): Promise<void>;
+  // v0.3 AdsPower-style
+  batchCreateProfiles(count: number, prefix: string, group?: string): Promise<{ ok: boolean; created?: number; error?: string }>;
+  duplicateProfile(id: string): Promise<{ ok: boolean; id?: string; error?: string }>;
+  exportCookies(profileId: string): Promise<{ ok: boolean; json?: string; error?: string }>;
+  importCookies(profileId: string, json: string): Promise<{ ok: boolean; imported?: number; error?: string }>;
+  setApiServer(enabled: boolean): Promise<ApiServerStatus>;
+  regenerateFingerprint(profileId: string): Promise<void>;
 }
 
 declare global { interface Window { veil: VeilApi; } }
@@ -134,3 +175,24 @@ export const DEFAULT_PRIVACY: PrivacyConfig = {
   userAgent: '', permissions: { media: 'ask', geolocation: 'ask', notifications: 'ask' },
 };
 export const DEFAULT_PROXY: ProxyConfig = { type: 'none', host: '', port: 0, proxyOnly: false, bypassList: '<local>' };
+
+/** Neutral default fingerprint for migrated/new profiles; seed is stable per profile. */
+export function defaultFingerprintConfig(seed: string): FingerprintConfig {
+  return {
+    seed: seed || 'veil',
+    userAgent: '',
+    platform: 'Win32',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    timezone: 'Asia/Dhaka',
+    screenWidth: 1920,
+    screenHeight: 1080,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: 0,
+    canvasNoise: true,
+    webglVendor: '',
+    webglRenderer: '',
+    audioNoise: true,
+  };
+}

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { AppState, PrivacyConfig, Profile, ProxyConfig, ProxyType } from '../shared/types';
+import type { AppState, FingerprintConfig, PrivacyConfig, Profile, ProxyConfig, ProxyType } from '../shared/types';
+import { defaultFingerprintConfig } from '../shared/types';
 
 type Props = { state: AppState };
 
@@ -114,118 +115,245 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 const ICONS = ['◆', '●', '▲', '■', '★', '⬢', '⚑', '◐'];
 const COLORS = ['#7c5cff', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#ec4899', '#64748b', '#111827'];
 
-/* ---------------- Profiles ---------------- */
+/* ---------------- Profiles (AdsPower-style manager, v0.3) ---------------- */
+
+// Fingerprint presets mirrored from src/core/fingerprint.ts PRESETS.
+// Renderer tsconfig only includes src/renderer + src/shared, so importing
+// core/ here is avoided; keep names/values in sync with core presets.
+type FpPreset = { id: string; name: string; config: Omit<FingerprintConfig, 'seed'> };
+const FP_CHROME = '138.0.0.0';
+const fpBase = (p: Partial<Omit<FingerprintConfig, 'seed'>>): Omit<FingerprintConfig, 'seed'> => ({
+  userAgent: '', platform: 'Win32', language: 'en-US', languages: ['en-US', 'en'],
+  timezone: 'America/New_York', screenWidth: 1920, screenHeight: 1080,
+  hardwareConcurrency: 8, deviceMemory: 8, maxTouchPoints: 0,
+  canvasNoise: true, webglVendor: '', webglRenderer: '', audioNoise: true, ...p,
+});
+const WIN_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FP_CHROME} Safari/537.36`;
+const MAC_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FP_CHROME} Safari/537.36`;
+const LIN_UA = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FP_CHROME} Safari/537.36`;
+const FP_PRESETS: FpPreset[] = [
+  { id: 'win11-intel-uhd', name: 'Windows 11 · Intel UHD Graphics', config: fpBase({ userAgent: WIN_UA, webglVendor: 'Google Inc. (Intel)', webglRenderer: 'ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)' }) },
+  { id: 'win10-nvidia-rtx3060', name: 'Windows 10 · NVIDIA RTX 3060', config: fpBase({ userAgent: WIN_UA, webglVendor: 'Google Inc. (NVIDIA)', webglRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)', screenWidth: 2560, screenHeight: 1440, hardwareConcurrency: 12, deviceMemory: 16 }) },
+  { id: 'win11-amd-radeon', name: 'Windows 11 · AMD Radeon', config: fpBase({ userAgent: WIN_UA, webglVendor: 'Google Inc. (AMD)', webglRenderer: 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)', hardwareConcurrency: 16, deviceMemory: 16 }) },
+  { id: 'win11-laptop-1366', name: 'Windows 11 Laptop · 1366×768', config: fpBase({ userAgent: WIN_UA, webglVendor: 'Google Inc. (Intel)', webglRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)', screenWidth: 1366, screenHeight: 768, hardwareConcurrency: 4, deviceMemory: 4 }) },
+  { id: 'mac-m1', name: 'macOS · Apple M1', config: fpBase({ userAgent: MAC_UA, platform: 'MacIntel', webglVendor: 'Google Inc. (Apple)', webglRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)', screenWidth: 1440, screenHeight: 900 }) },
+  { id: 'mac-m2-pro', name: 'macOS · Apple M2 Pro', config: fpBase({ userAgent: MAC_UA, platform: 'MacIntel', webglVendor: 'Google Inc. (Apple)', webglRenderer: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Pro, Unspecified Version)', screenWidth: 1512, screenHeight: 982, hardwareConcurrency: 12, deviceMemory: 16 }) },
+  { id: 'linux-ubuntu-intel', name: 'Linux · Ubuntu · Intel', config: fpBase({ userAgent: LIN_UA, platform: 'Linux x86_64', webglVendor: 'Google Inc. (Intel)', webglRenderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)' }) },
+  { id: 'linux-nvidia', name: 'Linux · NVIDIA', config: fpBase({ userAgent: LIN_UA, platform: 'Linux x86_64', webglVendor: 'Google Inc. (NVIDIA)', webglRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650/PCIe/SSE2, OpenGL 4.5.0)', hardwareConcurrency: 6 }) },
+];
+
+function Modal({ title, onCancel, children, wide }: {
+  title: string; onCancel: () => void; children: React.ReactNode; wide?: boolean;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onCancel(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onCancel]);
+  return (
+    <div className="modal-backdrop" role="presentation"
+      style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'grid', placeItems: 'center', background: 'rgba(4,6,12,.62)', backdropFilter: 'blur(3px)', padding: 20 }}
+      onClick={onCancel}>
+      <div className="modal pm-modal" role="dialog" aria-modal="true" aria-label={title}
+        style={{ width: wide ? 'min(760px,100%)' : 'min(520px,100%)' }}
+        onClick={(e) => e.stopPropagation()}>
+        <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <h3 style={{ margin: 0, fontSize: 17 }}>{title}</h3>
+          <button className="btn btn-ghost btn-sm" aria-label="Close dialog" onClick={onCancel}>✕</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+  return (
+    <label className="field">
+      <span className="label">{label}</span>
+      {children}
+      {hint ? <span className="hint">{hint}</span> : null}
+    </label>
+  );
+}
+
+const proxySummary = (p: Profile): string =>
+  p.proxy.type === 'none' ? 'Direct' : `${p.proxy.type}://${p.proxy.host}:${p.proxy.port}${p.proxy.proxyOnly ? ' · fail-closed' : ''}`;
+
+const fpSummary = (p: Profile): string => {
+  const f = p.fingerprint;
+  if (!f) return 'Default fingerprint';
+  return `${f.platform} · ${f.screenWidth}×${f.screenHeight} · ${f.timezone}`;
+};
+
 export function ProfilesPanel({ state }: Props) {
   const [name, setName] = useState('');
   const [icon, setIcon] = useState(ICONS[0]);
   const [color, setColor] = useState(COLORS[0]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [renames, setRenames] = useState<Record<string, string>>({});
-  const [pending, setPending] = useState(''); // 'create' | 'rename:<id>' | 'switch:<id>' | 'delete:<id>'
+  const [pending, setPending] = useState('');
   const [toDelete, setToDelete] = useState<Profile | null>(null);
+  const [search, setSearch] = useState('');
+  const [groupFilter, setGroupFilter] = useState('__all');
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [editing, setEditing] = useState<Profile | null>(null);
+  const [importing, setImporting] = useState<Profile | null>(null);
   const limit = state.entitlement.maxProfiles;
   const atLimit = state.profiles.length >= limit;
+  const groups = useMemo(
+    () => [...new Set(state.profiles.map((p) => p.group?.trim() || 'Default'))].sort(),
+    [state.profiles],
+  );
+  const visible = state.profiles.filter((p) => {
+    const g = p.group?.trim() || 'Default';
+    if (groupFilter !== '__all' && g !== groupFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [p.name, g, ...(p.tags ?? []), p.notes ?? '']
+      .some((s) => s.toLowerCase().includes(q));
+  });
 
-  const create = async () => {
+  const run = async (key: string, fn: () => Promise<void>) => {
     if (pending) return;
-    setError(''); setNotice('');
+    setError(''); setNotice(''); setPending(key);
+    try { await fn(); }
+    catch (e) { setError(errMsg(e, 'Action failed.')); }
+    finally { setPending(''); }
+  };
+
+  const create = () => run('create', async () => {
     const trimmed = name.trim();
     if (!trimmed) { setError('Enter a profile name first.'); return; }
     if (trimmed.length > 40) { setError('Profile name must be 40 characters or fewer.'); return; }
     if (atLimit) { setError(`Profile limit reached (${limit} on the ${state.entitlement.tier} plan).`); return; }
-    setPending('create');
-    try {
-      const r = await window.veil.createProfile(trimmed, icon, color);
-      if (!r.ok) setError(r.error ?? `Profile limit reached (${limit} on the ${state.entitlement.tier} plan).`);
-      else { setName(''); setNotice(`Profile “${trimmed}” created with its own isolated storage partition.`); }
-    } catch (e) { setError(errMsg(e, 'Could not create the profile.')); }
-    finally { setPending(''); }
-  };
+    const r = await window.veil.createProfile(trimmed, icon, color);
+    if (!r.ok) setError(r.error ?? `Profile limit reached (${limit} on the ${state.entitlement.tier} plan).`);
+    else { setName(''); setNotice(`Profile “${trimmed}” created with its own isolated storage partition.`); }
+  });
 
-  const rename = async (p: Profile) => {
-    const next = (renames[p.id] ?? '').trim();
-    if (!next || pending) return;
-    if (next.length > 40) { setError('Profile name must be 40 characters or fewer.'); return; }
-    setError(''); setNotice(''); setPending(`rename:${p.id}`);
-    try {
-      const r = await window.veil.updateProfile(p.id, { name: next });
-      if (!r.ok) setError(r.error ?? 'Rename failed.');
-      else { setRenames((m) => ({ ...m, [p.id]: '' })); setNotice(`Profile renamed to “${next}”.`); }
-    } catch (e) { setError(errMsg(e, 'Rename failed.')); }
-    finally { setPending(''); }
-  };
+  const open = (p: Profile) => run(`open:${p.id}`, async () => {
+    await window.veil.selectProfile(p.id);
+    await window.veil.newTab(p.id, p.startupUrl?.trim() || undefined);
+    setNotice(`Opened “${p.name}”${p.startupUrl ? ` at ${p.startupUrl}` : ''}.`);
+  });
+
+  const duplicate = (p: Profile) => run(`dup:${p.id}`, async () => {
+    const r = await window.veil.duplicateProfile(p.id);
+    if (!r.ok) setError(r.error ?? (atLimit
+      ? `Profile limit reached (${limit} on the ${state.entitlement.tier} plan) — Premium allows up to 10.`
+      : 'Duplicate failed.'));
+    else setNotice(`Duplicated “${p.name}” (settings copied, cookies/logins are not).`);
+  });
+
+  const exportCookies = (p: Profile) => run(`export:${p.id}`, async () => {
+    const r = await window.veil.exportCookies(p.id);
+    if (!r.ok || r.json === undefined) { setError(r.error ?? 'Cookie export failed.'); return; }
+    const blob = new Blob([r.json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `veil-cookies-${p.name.replace(/[^\w-]+/g, '_')}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setNotice(`Cookies for “${p.name}” exported — this file contains live session cookies, keep it private.`);
+  });
 
   const doDelete = async () => {
-    if (!toDelete || pending) return;
-    setError(''); setNotice(''); setPending(`delete:${toDelete.id}`);
-    try {
-      const r = await window.veil.deleteProfile(toDelete.id);
+    if (!toDelete) return;
+    const p = toDelete;
+    await run(`delete:${p.id}`, async () => {
+      const r = await window.veil.deleteProfile(p.id);
       if (!r.ok) setError(r.error ?? 'Delete failed.');
-      else setNotice(`Profile “${toDelete.name}” and its isolated data were deleted.`);
-      setToDelete(null);
-    } catch (e) { setError(errMsg(e, 'Delete failed.')); setToDelete(null); }
-    finally { setPending(''); }
+      else setNotice(`Profile “${p.name}” and its isolated data were deleted.`);
+    });
+    setToDelete(null);
   };
 
   return (
     <div className="panel">
-      <PanelHeader title="Profiles"
+      <PanelHeader title="Profile Manager"
         badge={`${state.profiles.length} / ${limit} · ${state.entitlement.tier}`}
-        subtitle="Each profile has genuinely isolated cookies, cache, site storage, history, bookmarks, downloads, privacy settings and proxy settings (separate Chromium storage partition)." />
+        subtitle="AdsPower-style manager: every profile has genuinely isolated cookies, cache, storage, history, proxy and fingerprint settings (separate Chromium storage partition)." />
       <Notice kind="error">{error}</Notice>
       <Notice kind="success">{notice}</Notice>
 
-      <Section title="Your profiles">
-        {state.profiles.map((p) => {
-          const hist = state.history.filter((h) => h.profileId === p.id).length;
-          const marks = state.bookmarks.filter((b) => b.profileId === p.id).length;
-          const dls = state.downloads.filter((d) => d.profileId === p.id).length;
-          const isActive = p.id === state.activeProfileId;
-          return (
-            <div key={p.id} className="card row" style={{ gap: 14, alignItems: 'center', padding: 14, marginBottom: 10, flexWrap: 'wrap' }}>
-              <span aria-hidden style={{
-                width: 44, height: 44, borderRadius: 12, background: p.color, color: '#fff',
-                display: 'grid', placeItems: 'center', fontSize: 20, flex: '0 0 auto',
-              }}>{p.icon}</span>
-              <div style={{ flex: '1 1 220px', minWidth: 200 }}>
-                <div className="row" style={{ gap: 8, alignItems: 'center' }}>
-                  <strong>{p.name}</strong>
-                  {isActive ? <span className="badge">Active</span> : null}
-                  <span className="badge">Chromium</span>
-                </div>
-                <div className="hint" style={{ marginTop: 4 }}>
-                  {hist} history · {marks} bookmarks · {dls} downloads · created {fmtDate(p.createdAt)}
-                </div>
-                <div className="hint">Partition: persist:veil-{p.id}</div>
+      <div className="pm-toolbar">
+        <input className="input" type="search" placeholder="Search name, group, tag or notes…"
+          aria-label="Search profiles" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select className="select" aria-label="Filter by group" value={groupFilter}
+          onChange={(e) => setGroupFilter(e.target.value)}>
+          <option value="__all">All groups</option>
+          {groups.map((g) => <option key={g} value={g}>{g}</option>)}
+        </select>
+        <button className="btn" disabled={atLimit || !!pending}
+          title={atLimit ? `Profile limit reached (${limit} on the ${state.entitlement.tier} plan)` : 'Create many profiles at once'}
+          onClick={() => setBatchOpen(true)}>Batch create</button>
+        <span className="hint">{visible.length} of {state.profiles.length} shown</span>
+      </div>
+
+      <Section title="Profiles">
+        {visible.length === 0 ? (
+          <p className="hint" style={{ margin: 0 }}>No profiles match the current search / group filter.</p>
+        ) : (
+          <div className="pm-table-wrap">
+            <div className="pm-table" role="table" aria-label="Profiles">
+              <div className="pm-row pm-head" role="row">
+                <span>Profile</span><span>Group / Tags</span><span>Proxy</span>
+                <span>Fingerprint</span><span>Last opened</span><span>Actions</span>
               </div>
-              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                <input className="input" aria-label={`Rename ${p.name}`} placeholder="New name" maxLength={40}
-                  value={renames[p.id] ?? ''} style={{ width: 140 }} disabled={!!pending}
-                  onChange={(e) => setRenames((m) => ({ ...m, [p.id]: e.target.value }))}
-                  onKeyDown={(e) => { if (e.key === 'Enter') void rename(p); }} />
-                <button className="btn" disabled={!renames[p.id]?.trim() || !!pending}
-                  onClick={() => void rename(p)}>
-                  {pending === `rename:${p.id}` ? 'Renaming…' : 'Rename'}
-                </button>
-                {!isActive && (
-                  <button className="btn btn-primary" disabled={!!pending}
-                    onClick={async () => {
-                      setError(''); setPending(`switch:${p.id}`);
-                      try { await window.veil.selectProfile(p.id); }
-                      catch (e) { setError(errMsg(e, 'Could not switch profile.')); }
-                      finally { setPending(''); }
-                    }}>
-                    {pending === `switch:${p.id}` ? 'Switching…' : 'Switch'}
-                  </button>
-                )}
-                <button className="btn btn-danger" disabled={state.profiles.length <= 1 || !!pending}
-                  title={state.profiles.length <= 1 ? 'You need at least one profile' : 'Delete profile'}
-                  onClick={() => setToDelete(p)}>Delete</button>
-              </div>
+              {visible.map((p) => {
+                const isActive = p.id === state.activeProfileId;
+                const busy = !!pending;
+                return (
+                  <div key={p.id} className={`pm-row${isActive ? ' pm-row-active' : ''}`} role="row">
+                    <span className="pm-profile">
+                      <span aria-hidden className="pm-avatar" style={{ background: p.color }}>{p.icon}</span>
+                      <span style={{ minWidth: 0 }}>
+                        <strong className="truncate" style={{ display: 'block' }}>{p.name}</strong>
+                        <span className="hint">
+                          {isActive ? 'Active · ' : ''}created {fmtDate(p.createdAt)}
+                          {p.notes ? ` · ${p.notes}` : ''}
+                        </span>
+                      </span>
+                    </span>
+                    <span>
+                      <span className="badge badge-accent">{p.group?.trim() || 'Default'}</span>
+                      {(p.tags ?? []).map((t) => <span key={t} className="badge" style={{ marginLeft: 4 }}>{t}</span>)}
+                    </span>
+                    <span className="hint" title={proxySummary(p)}>{proxySummary(p)}</span>
+                    <span className="hint" title={fpSummary(p)}>{fpSummary(p)}</span>
+                    <span className="hint">{p.lastOpenedAt ? fmtDate(p.lastOpenedAt) : 'Never'}</span>
+                    <span className="pm-actions">
+                      <button className="btn btn-primary btn-sm" disabled={busy}
+                        onClick={() => void open(p)}>
+                        {pending === `open:${p.id}` ? 'Opening…' : 'Open'}
+                      </button>
+                      <button className="btn btn-sm" disabled={busy} onClick={() => setEditing(p)}>Edit</button>
+                      <button className="btn btn-sm" disabled={busy}
+                        title={atLimit ? `Profile limit reached (${limit} on the ${state.entitlement.tier} plan)` : 'Copy settings into a new profile'}
+                        onClick={() => void duplicate(p)}>
+                        {pending === `dup:${p.id}` ? 'Copying…' : 'Duplicate'}
+                      </button>
+                      <button className="btn btn-sm" disabled={busy}
+                        title="Download this profile's cookies as JSON"
+                        onClick={() => void exportCookies(p)}>
+                        {pending === `export:${p.id}` ? 'Exporting…' : 'Export cookies'}
+                      </button>
+                      <button className="btn btn-sm" disabled={busy}
+                        title="Import cookies from a JSON file or pasted text"
+                        onClick={() => setImporting(p)}>Import cookies</button>
+                      <button className="btn btn-danger btn-sm"
+                        disabled={state.profiles.length <= 1 || busy}
+                        title={state.profiles.length <= 1 ? 'You need at least one profile' : 'Delete profile and its data'}
+                        onClick={() => setToDelete(p)}>Delete</button>
+                    </span>
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+          </div>
+        )}
       </Section>
 
       <Section title="Create profile">
@@ -262,9 +390,26 @@ export function ProfilesPanel({ state }: Props) {
             {pending === 'create' ? 'Creating…' : 'Create profile'}
           </button>
         </div>
-        <p className="hint" style={{ marginBottom: 0 }}>Name up to 40 characters. A new profile starts empty — no cookies or logins are copied from other profiles.</p>
+        <p className="hint" style={{ marginBottom: 0 }}>A new profile starts empty — no cookies or logins are copied from other profiles. Use Edit on a profile to set group, tags, notes, startup URL and fingerprint.</p>
       </Section>
 
+      {batchOpen && (
+        <BatchCreateDialog state={state} groups={groups}
+          onCancel={() => setBatchOpen(false)}
+          onDone={(msg) => { setBatchOpen(false); setNotice(msg); setError(''); }}
+          onError={setError} />
+      )}
+      {editing && (
+        <EditProfileDialog state={state} profile={state.profiles.find((p) => p.id === editing.id) ?? editing}
+          groups={groups}
+          onCancel={() => setEditing(null)}
+          onDone={(msg) => { setEditing(null); setNotice(msg); setError(''); }} />
+      )}
+      {importing && (
+        <ImportCookiesDialog profile={importing}
+          onCancel={() => setImporting(null)}
+          onDone={(msg) => { setImporting(null); setNotice(msg); setError(''); }} />
+      )}
       <ConfirmDialog open={!!toDelete} title="Delete profile?"
         message={toDelete ? `Delete profile “${toDelete.name}” and its isolated cookies, cache, history and bookmarks? This cannot be undone.` : ''}
         confirmLabel="Delete profile" pending={pending.startsWith('delete:')}
@@ -272,6 +417,349 @@ export function ProfilesPanel({ state }: Props) {
     </div>
   );
 }
+
+function BatchCreateDialog({ state, groups, onCancel, onDone, onError }: {
+  state: AppState; groups: string[];
+  onCancel: () => void; onDone: (msg: string) => void; onError: (msg: string) => void;
+}) {
+  const remaining = Math.max(0, state.entitlement.maxProfiles - state.profiles.length);
+  const [count, setCount] = useState(Math.min(5, Math.max(1, remaining)));
+  const [prefix, setPrefix] = useState('Profile');
+  const [group, setGroup] = useState('Default');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async () => {
+    if (busy) return;
+    const n = Math.floor(count);
+    if (!Number.isFinite(n) || n < 1) { setError('Count must be at least 1.'); return; }
+    if (!prefix.trim()) { setError('Enter a name prefix (profiles will be named “Prefix 1”, “Prefix 2”, …).'); return; }
+    if (n > remaining) {
+      setError(`Only ${remaining} profile slot${remaining === 1 ? '' : 's'} left on the ${state.entitlement.tier} plan ` +
+        `(limit ${state.entitlement.maxProfiles}).${state.entitlement.tier === 'free' ? ' Premium raises the limit to 10.' : ''}`);
+      return;
+    }
+    setBusy(true); setError('');
+    try {
+      const r = await window.veil.batchCreateProfiles(n, prefix.trim(), group.trim() || undefined);
+      if (!r.ok) {
+        const msg = r.error ?? 'Batch create failed.';
+        setError(msg); onError(msg);
+      } else {
+        onDone(`Created ${r.created ?? n} profile${(r.created ?? n) === 1 ? '' : 's'} in group “${group.trim() || 'Default'}”.`);
+      }
+    } catch (e) { setError(errMsg(e, 'Batch create failed.')); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Modal title="Batch create profiles" onCancel={onCancel}>
+      <Notice kind="error">{error}</Notice>
+      <div className="form-grid">
+        <Field label="How many" hint={`${remaining} slot${remaining === 1 ? '' : 's'} left (${state.profiles.length}/${state.entitlement.maxProfiles} used, ${state.entitlement.tier} plan)`}>
+          <input className="input" type="number" min={1} max={Math.max(1, remaining)} value={count}
+            disabled={busy} onChange={(e) => setCount(Number(e.target.value))} />
+        </Field>
+        <Field label="Name prefix" hint="Profiles are named “Prefix 1”, “Prefix 2”, …">
+          <input className="input" value={prefix} maxLength={32} disabled={busy} autoFocus
+            onChange={(e) => setPrefix(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
+        </Field>
+        <Field label="Group">
+          <input className="input" value={group} maxLength={40} disabled={busy}
+            list="veil-batch-groups" onChange={(e) => setGroup(e.target.value)} />
+          <datalist id="veil-batch-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
+        </Field>
+      </div>
+      <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>
+        <button className="btn" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || remaining < 1} onClick={() => void submit()}>
+          {busy ? 'Creating…' : `Create ${Math.max(1, Math.floor(count) || 1)} profiles`}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function ImportCookiesDialog({ profile, onCancel, onDone }: {
+  profile: Profile; onCancel: () => void; onDone: (msg: string) => void;
+}) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const onFile = async (file: File | undefined) => {
+    if (!file) return;
+    try { setText(await file.text()); setError(''); }
+    catch { setError('Could not read that file — paste the JSON instead.'); }
+  };
+  const submit = async () => {
+    if (busy) return;
+    const json = text.trim();
+    if (!json) { setError('Choose a cookie JSON file or paste cookie JSON first.'); return; }
+    try { JSON.parse(json); }
+    catch { setError('That is not valid JSON — export cookies from a profile first, then import that file.'); return; }
+    setBusy(true); setError('');
+    try {
+      const r = await window.veil.importCookies(profile.id, json);
+      if (!r.ok) setError(r.error ?? 'Cookie import failed.');
+      else onDone(`Imported ${r.imported ?? 0} cookie${r.imported === 1 ? '' : 's'} into “${profile.name}”. Reload the site to use the session.`);
+    } catch (e) { setError(errMsg(e, 'Cookie import failed.')); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Modal title={`Import cookies — ${profile.name}`} onCancel={onCancel} wide>
+      <Notice kind="error">{error}</Notice>
+      <p className="hint" style={{ marginTop: 0 }}>
+        Importing cookies can sign this profile into accounts. Only import files you exported yourself
+        or fully trust — a cookie file is effectively a login.
+      </p>
+      <Field label="Cookie JSON file">
+        <input className="input" type="file" accept=".json,application/json" disabled={busy}
+          onChange={(e) => void onFile(e.target.files?.[0])} />
+      </Field>
+      <Field label="…or paste cookie JSON">
+        <textarea className="input textarea" rows={8} value={text} disabled={busy}
+          placeholder="[{&quot;name&quot;:&quot;session&quot;,&quot;value&quot;:&quot;…&quot;,&quot;domain&quot;:&quot;.example.com&quot;,&quot;path&quot;:&quot;/&quot;}]"
+          onChange={(e) => setText(e.target.value)} />
+      </Field>
+      <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>
+        <button className="btn" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || !text.trim()} onClick={() => void submit()}>
+          {busy ? 'Importing…' : 'Import cookies'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function EditProfileDialog({ state, profile, groups, onCancel, onDone }: {
+  state: AppState; profile: Profile; groups: string[];
+  onCancel: () => void; onDone: (msg: string) => void;
+}) {
+  const [name, setName] = useState(profile.name);
+  const [icon, setIcon] = useState(profile.icon);
+  const [color, setColor] = useState(profile.color);
+  const [group, setGroup] = useState(profile.group ?? 'Default');
+  const [tags, setTags] = useState((profile.tags ?? []).join(', '));
+  const [notes, setNotes] = useState(profile.notes ?? '');
+  const [startupUrl, setStartupUrl] = useState(profile.startupUrl ?? '');
+  const [fp, setFp] = useState<FingerprintConfig>(
+    () => profile.fingerprint ?? defaultFingerprintConfig(profile.id));
+  const [presetId, setPresetId] = useState('');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [regenPending, setRegenPending] = useState(false);
+  void state;
+
+  // After regenerateFingerprint, main pushes fresh state; adopt the new config.
+  const liveSeed = profile.fingerprint?.seed;
+  useEffect(() => {
+    if (regenPending && profile.fingerprint && profile.fingerprint.seed !== fp.seed) {
+      setFp(profile.fingerprint);
+      setRegenPending(false);
+      setPresetId('');
+    }
+  }, [regenPending, profile.fingerprint, liveSeed]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const patchFp = (p: Partial<FingerprintConfig>) => { setFp((f) => ({ ...f, ...p })); setPresetId(''); };
+  const num = (v: string, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+
+  const regenerate = async () => {
+    if (busy) return;
+    setBusy('regen'); setError(''); setRegenPending(true);
+    try {
+      await window.veil.regenerateFingerprint(profile.id);
+      // If state push is slow, the effect above adopts it when it arrives;
+      // clear the spinner now either way.
+      window.setTimeout(() => setRegenPending(false), 4000);
+    } catch (e) { setError(errMsg(e, 'Could not regenerate the fingerprint.')); setRegenPending(false); }
+    finally { setBusy(''); }
+  };
+
+  const save = async () => {
+    if (busy) return;
+    const trimmed = name.trim();
+    if (!trimmed) { setError('Profile name cannot be empty.'); return; }
+    if (trimmed.length > 40) { setError('Profile name must be 40 characters or fewer.'); return; }
+    const url = startupUrl.trim();
+    if (url && !/^https?:\/\//i.test(url)) { setError('Startup URL must start with http:// or https:// (or be empty).'); return; }
+    const cleanFp: FingerprintConfig = {
+      ...fp,
+      userAgent: fp.userAgent.trim(),
+      platform: fp.platform.trim() || 'Win32',
+      language: fp.language.trim() || 'en-US',
+      languages: fp.languages.map((l) => l.trim()).filter(Boolean).length
+        ? fp.languages.map((l) => l.trim()).filter(Boolean)
+        : [fp.language.trim() || 'en-US'],
+      timezone: fp.timezone.trim() || 'Asia/Dhaka',
+      screenWidth: Math.min(7680, Math.max(320, Math.round(fp.screenWidth) || 1920)),
+      screenHeight: Math.min(4320, Math.max(240, Math.round(fp.screenHeight) || 1080)),
+      hardwareConcurrency: Math.min(64, Math.max(1, Math.round(fp.hardwareConcurrency) || 8)),
+      deviceMemory: Math.min(64, Math.max(1, fp.deviceMemory || 8)),
+      maxTouchPoints: Math.min(20, Math.max(0, Math.round(fp.maxTouchPoints) || 0)),
+      webglVendor: fp.webglVendor.trim(),
+      webglRenderer: fp.webglRenderer.trim(),
+    };
+    setBusy('save'); setError('');
+    try {
+      const r = await window.veil.updateProfile(profile.id, {
+        name: trimmed, icon, color,
+        group: group.trim() || 'Default',
+        tags: tags.split(',').map((t) => t.trim()).filter(Boolean).slice(0, 20),
+        notes: notes.trim(),
+        startupUrl: url || undefined,
+        fingerprint: cleanFp,
+      });
+      if (!r.ok) setError(r.error ?? 'Could not save the profile.');
+      else onDone(`Profile “${trimmed}” updated (group, tags, fingerprint saved).`);
+    } catch (e) { setError(errMsg(e, 'Could not save the profile.')); }
+    finally { setBusy(''); }
+  };
+
+  return (
+    <Modal title={`Edit profile — ${profile.name}`} onCancel={onCancel} wide>
+      <Notice kind="error">{error}</Notice>
+      <div className="pm-scroll">
+        <div className="form-grid">
+          <Field label="Name">
+            <input className="input" value={name} maxLength={40} autoFocus disabled={!!busy}
+              onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label="Group">
+            <input className="input" value={group} maxLength={40} disabled={!!busy}
+              list="veil-edit-groups" onChange={(e) => setGroup(e.target.value)} />
+            <datalist id="veil-edit-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
+          </Field>
+          <Field label="Tags" hint="Comma-separated, e.g. facebook, shop-1, bd">
+            <input className="input" value={tags} disabled={!!busy} placeholder="tag1, tag2"
+              onChange={(e) => setTags(e.target.value)} />
+          </Field>
+          <Field label="Startup URL" hint="Opened when you click Open for this profile">
+            <input className="input" value={startupUrl} disabled={!!busy} placeholder="https://example.com"
+              onChange={(e) => setStartupUrl(e.target.value)} />
+          </Field>
+        </div>
+        <Field label="Notes">
+          <textarea className="input textarea" rows={2} value={notes} disabled={!!busy} maxLength={500}
+            placeholder="Account email hint, purpose, anything you need to remember…"
+            onChange={(e) => setNotes(e.target.value)} />
+        </Field>
+        <div className="row" style={{ gap: 14, flexWrap: 'wrap', margin: '6px 0 14px' }}>
+          <span className="row" style={{ gap: 6 }} aria-label="Profile icon">
+            {ICONS.map((i) => (
+              <button key={i} type="button" className="btn btn-sm" aria-pressed={icon === i} disabled={!!busy}
+                style={{ outline: icon === i ? '2px solid currentColor' : undefined, minWidth: 34 }}
+                onClick={() => setIcon(i)}>{i}</button>
+            ))}
+          </span>
+          <span className="row" style={{ gap: 6 }} aria-label="Profile colour">
+            {COLORS.map((c) => (
+              <button key={c} type="button" aria-label={`Colour ${c}`} aria-pressed={color === c} disabled={!!busy}
+                onClick={() => setColor(c)}
+                style={{ width: 26, height: 26, borderRadius: '50%', background: c, cursor: 'pointer',
+                  border: color === c ? '3px solid currentColor' : '1px solid rgba(127,127,127,.4)' }} />
+            ))}
+          </span>
+        </div>
+
+        <h4 className="pm-subhead">Fingerprint</h4>
+        <p className="hint" style={{ marginTop: 0 }}>
+          Honest scope: these values are applied to pages via injection and session settings.
+          They make casual cross-profile correlation harder; they do not make this profile
+          indistinguishable from a real separate machine.
+        </p>
+        <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'end' }}>
+          <Field label="Preset">
+            <select className="select" value={presetId} disabled={!!busy}
+              onChange={(e) => {
+                const preset = FP_PRESETS.find((p) => p.id === e.target.value);
+                setPresetId(e.target.value);
+                if (preset) setFp((f) => ({ ...preset.config, seed: f.seed }));
+              }}>
+              <option value="">Custom / current values</option>
+              {FP_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </Field>
+          <button className="btn" disabled={!!busy} onClick={() => void regenerate()}>
+            {busy === 'regen' || regenPending ? 'Regenerating…' : '↻ Regenerate fingerprint'}
+          </button>
+          <span className="hint">Seed: <code>{fp.seed}</code></span>
+        </div>
+        <div className="form-grid" style={{ marginTop: 12 }}>
+          <Field label="User-Agent" hint="Empty = default Chromium UA">
+            <input className="input" value={fp.userAgent} disabled={!!busy}
+              onChange={(e) => patchFp({ userAgent: e.target.value })} />
+          </Field>
+          <Field label="Platform">
+            <input className="input" value={fp.platform} disabled={!!busy}
+              onChange={(e) => patchFp({ platform: e.target.value })} />
+          </Field>
+          <Field label="Language">
+            <input className="input" value={fp.language} disabled={!!busy} placeholder="en-US"
+              onChange={(e) => patchFp({ language: e.target.value })} />
+          </Field>
+          <Field label="Languages" hint="Comma-separated">
+            <input className="input" value={fp.languages.join(', ')} disabled={!!busy}
+              onChange={(e) => patchFp({ languages: e.target.value.split(',') })} />
+          </Field>
+          <Field label="Timezone (IANA)">
+            <input className="input" value={fp.timezone} disabled={!!busy} placeholder="Asia/Dhaka"
+              list="veil-timezones" onChange={(e) => patchFp({ timezone: e.target.value })} />
+            <datalist id="veil-timezones">
+              {['Asia/Dhaka', 'Asia/Kolkata', 'Asia/Singapore', 'Europe/London', 'Europe/Berlin',
+                'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+                'Australia/Sydney', 'UTC'].map((tz) => <option key={tz} value={tz} />)}
+            </datalist>
+          </Field>
+          <Field label="Screen width">
+            <input className="input" type="number" min={320} max={7680} value={fp.screenWidth} disabled={!!busy}
+              onChange={(e) => patchFp({ screenWidth: num(e.target.value, fp.screenWidth) })} />
+          </Field>
+          <Field label="Screen height">
+            <input className="input" type="number" min={240} max={4320} value={fp.screenHeight} disabled={!!busy}
+              onChange={(e) => patchFp({ screenHeight: num(e.target.value, fp.screenHeight) })} />
+          </Field>
+          <Field label="CPU cores">
+            <input className="input" type="number" min={1} max={64} value={fp.hardwareConcurrency} disabled={!!busy}
+              onChange={(e) => patchFp({ hardwareConcurrency: num(e.target.value, fp.hardwareConcurrency) })} />
+          </Field>
+          <Field label="Device memory (GB)">
+            <input className="input" type="number" min={1} max={64} step={1} value={fp.deviceMemory} disabled={!!busy}
+              onChange={(e) => patchFp({ deviceMemory: num(e.target.value, fp.deviceMemory) })} />
+          </Field>
+          <Field label="Max touch points">
+            <input className="input" type="number" min={0} max={20} value={fp.maxTouchPoints} disabled={!!busy}
+              onChange={(e) => patchFp({ maxTouchPoints: num(e.target.value, fp.maxTouchPoints) })} />
+          </Field>
+          <Field label="WebGL vendor" hint="Empty = real GPU">
+            <input className="input" value={fp.webglVendor} disabled={!!busy}
+              onChange={(e) => patchFp({ webglVendor: e.target.value })} />
+          </Field>
+          <Field label="WebGL renderer" hint="Empty = real GPU">
+            <input className="input" value={fp.webglRenderer} disabled={!!busy}
+              onChange={(e) => patchFp({ webglRenderer: e.target.value })} />
+          </Field>
+        </div>
+        <Toggle label="Canvas noise" desc="Seeded per-profile noise on canvas readback (stable within this profile)."
+          checked={fp.canvasNoise} disabled={!!busy} onChange={(v) => patchFp({ canvasNoise: v })} />
+        <Toggle label="Audio noise" desc="Seeded per-profile noise on AudioContext fingerprint reads."
+          checked={fp.audioNoise} disabled={!!busy} onChange={(v) => patchFp({ audioNoise: v })} />
+      </div>
+      <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 18 }}>
+        <button className="btn" disabled={!!busy} onClick={onCancel}>Cancel</button>
+        <button className="btn btn-primary" disabled={!!busy} onClick={() => void save()}>
+          {busy === 'save' ? 'Saving…' : 'Save profile'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 
 /* ---------------- Privacy ---------------- */
 const UA_PRESETS: { label: string; value: string }[] = [
@@ -752,6 +1240,79 @@ export function BookmarksPanel({ state }: Props) {
   );
 }
 
+function ApiServerCard({ state }: Props) {
+  const api = state.apiServer ?? { enabled: false, port: 50325, token: '' };
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [showToken, setShowToken] = useState(false);
+
+  const toggle = async (enabled: boolean) => {
+    if (busy) return;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const r = await window.veil.setApiServer(enabled);
+      setNotice(r.enabled
+        ? `Automation API running on http://127.0.0.1:${r.port} (this computer only).`
+        : 'Automation API stopped.');
+    } catch (e) { setError(errMsg(e, 'Could not change the automation API.')); }
+    finally { setBusy(false); }
+  };
+
+  const copyToken = async () => {
+    setError(''); setNotice('');
+    try {
+      await navigator.clipboard.writeText(api.token);
+      setNotice('API token copied to clipboard.');
+    } catch {
+      setShowToken(true);
+      setError('Clipboard unavailable — token is shown below, copy it manually.');
+    }
+  };
+
+  const endpoints = [
+    'GET  /api/v1/status',
+    'GET  /api/v1/profile/list',
+    'POST /api/v1/profile/create   { "name": "Shop 1", "group": "Default" }',
+    'POST /api/v1/profile/start    { "id": "<profileId>", "url": "https://example.com" }',
+    'POST /api/v1/profile/stop     { "id": "<profileId>" }',
+    'GET  /api/v1/profile/:id/cookies',
+  ].join('\n');
+
+  return (
+    <Section title="Automation API (local)">
+      <Notice kind="error">{error}</Notice>
+      <Notice kind="success">{notice}</Notice>
+      <Toggle label="Enable local automation API"
+        desc="AdsPower-style HTTP API for scripts on this computer. Binds to 127.0.0.1 only — it is not reachable from your network or the internet. Every request needs the Bearer token below."
+        checked={api.enabled} disabled={busy} onChange={(v) => void toggle(v)} />
+      <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 }}>
+        <span className={`badge ${api.enabled ? 'badge-success' : ''}`}>
+          {api.enabled ? `Running · http://127.0.0.1:${api.port}` : 'Stopped'}
+        </span>
+        <span className="hint">Port {api.port}</span>
+      </div>
+      <Field label="Bearer token" hint="Treat this like a password — anyone with it can control profiles from this computer.">
+        <span className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <input className="input mono" readOnly aria-label="Automation API token"
+            type={showToken ? 'text' : 'password'} value={api.token}
+            placeholder="Token appears after first enable"
+            style={{ flex: '1 1 300px' }}
+            onFocus={(e) => e.target.select()} />
+          <button className="btn" disabled={!api.token} onClick={() => setShowToken((v) => !v)}>
+            {showToken ? 'Hide' : 'Show'}
+          </button>
+          <button className="btn" disabled={!api.token} onClick={() => void copyToken()}>Copy token</button>
+        </span>
+      </Field>
+      <p className="hint" style={{ marginBottom: 6 }}>
+        Example: <code>curl -H "Authorization: Bearer &lt;token&gt;" http://127.0.0.1:{api.port}/api/v1/profile/list</code>
+      </p>
+      <pre className="api-endpoints" aria-label="Automation API endpoints">{endpoints}</pre>
+    </Section>
+  );
+}
+
 /* ---------------- Settings ---------------- */
 export function SettingsPanel({ state }: Props) {
   const profile = activeProfile(state);
@@ -827,6 +1388,7 @@ export function SettingsPanel({ state }: Props) {
           </button>
         </div>
       </Section>
+      <ApiServerCard state={state} />
       <Section title="Keyboard shortcuts">
         <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.9 }}>
           <li><kbd>Ctrl+T</kbd> new tab · <kbd>Ctrl+W</kbd> close tab · <kbd>Ctrl+L</kbd> address bar</li>

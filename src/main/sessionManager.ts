@@ -12,8 +12,9 @@
 
 import * as net from 'node:net';
 import * as tls from 'node:tls';
-import type { Session } from 'electron';
-import type { PrivacyConfig, Profile, ProxyConfig } from '../shared/types';
+import type { Session, WebContents } from 'electron';
+import type { FingerprintConfig, PrivacyConfig, Profile, ProxyConfig } from '../shared/types';
+import { buildInjectionScript } from '../core/fingerprint';
 import { isTrackerUrl, shouldBlockThirdPartyCookie } from '../core/privacy';
 import { buildProxyRules, resolveEffectiveProxy, validateProxy } from '../core/proxy';
 
@@ -26,8 +27,49 @@ export interface ProxyTestResult {
 interface SessionPrivacyState {
   profileId: string;
   privacy: PrivacyConfig;
+  fingerprint?: FingerprintConfig;
   onTrackerBlocked: (profileId: string) => void;
   defaultUserAgent: string | null;
+}
+
+const LANGUAGE_TAG_RE = /^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/;
+
+/** Accept-Language value from fingerprint languages, e.g. "en-US,en;q=0.9". */
+export function acceptLanguageFor(fp: FingerprintConfig | undefined): string {
+  if (!fp) return '';
+  const langs = (fp.languages?.length ? fp.languages : [fp.language])
+    .filter((l): l is string => typeof l === 'string' && LANGUAGE_TAG_RE.test(l.trim()))
+    .map((l) => l.trim())
+    .slice(0, 8);
+  return langs
+    .map((l, i) => (i === 0 ? l : `${l};q=${Math.max(0.1, 1 - i * 0.1).toFixed(1)}`))
+    .join(',');
+}
+
+/** Effective UA: fingerprint UA wins, then privacy UA, then Chromium default. */
+export function effectiveUserAgent(
+  profile: Profile,
+  defaultUserAgent: string,
+): string {
+  const fpUa = profile.fingerprint?.userAgent?.trim();
+  if (fpUa) return fpUa.replace(/[\r\n]/g, ' ');
+  const privacyUa = profile.privacy?.userAgent?.trim();
+  if (privacyUa) return privacyUa.replace(/[\r\n]/g, ' ');
+  return defaultUserAgent;
+}
+
+/**
+ * Inject the fingerprint script into a page (main world). Called on
+ * dom-ready for every navigation; the script's own guard makes repeat
+ * injection in the same document a no-op. Honest limitation: dom-ready
+ * injection races early page scripts, which may read real values first —
+ * there is no preload in web pages by design.
+ */
+export function injectFingerprint(wc: WebContents, profile: Profile): void {
+  if (!profile.fingerprint || wc.isDestroyed()) return;
+  wc.executeJavaScript(buildInjectionScript(profile.fingerprint), true).catch(() => {
+    /* page navigated away; reapplies on next dom-ready */
+  });
 }
 
 /** Mutable config, keyed by profileId (one partition/session per profile). */
@@ -100,6 +142,10 @@ export function applyPrivacyToSession(
     permissions: { ...(incoming.permissions ?? {}) },
   } as PrivacyConfig;
   state.onTrackerBlocked = onTrackerBlocked;
+  // Clone fingerprint too: header/UA enforcement reads this map per request.
+  state.fingerprint = profile.fingerprint
+    ? { ...profile.fingerprint, languages: [...(profile.fingerprint.languages ?? [])] }
+    : undefined;
   stateByProfile.set(profile.id, state);
 
   const holder = profileOfSession.get(sess) ?? { profileId: profile.id };
@@ -111,8 +157,7 @@ export function applyPrivacyToSession(
   if (state.defaultUserAgent === null) {
     try { state.defaultUserAgent = sess.getUserAgent(); } catch { state.defaultUserAgent = ''; }
   }
-  const ua = typeof state.privacy.userAgent === 'string' ? state.privacy.userAgent.trim() : '';
-  const effectiveUa = ua || state.defaultUserAgent;
+  const effectiveUa = effectiveUserAgent(profile, state.defaultUserAgent);
   try {
     if (effectiveUa) sess.setUserAgent(effectiveUa);
   } catch { /* UA is best-effort; never break session setup over it */ }
@@ -195,16 +240,27 @@ export function applyPrivacyToSession(
     try {
       const s = stateFor(sess);
       if (!s) return callback({});
-      const existing = Object.keys(details.requestHeaders)
-        .filter((key) => key.toLowerCase() === 'dnt');
+      // One listener owns both header rewrites: DNT (privacy) and
+      // Accept-Language (fingerprint, so header matches navigator.language).
       const wantDnt = !!s.privacy.doNotTrack;
-      const alreadyCorrect = wantDnt
-        ? existing.length === 1 && details.requestHeaders[existing[0]] === '1'
-        : existing.length === 0;
-      if (alreadyCorrect) return callback({});
+      const wantLang = acceptLanguageFor(s.fingerprint);
+      const dntKeys = Object.keys(details.requestHeaders)
+        .filter((key) => key.toLowerCase() === 'dnt');
+      const langKeys = Object.keys(details.requestHeaders)
+        .filter((key) => key.toLowerCase() === 'accept-language');
+      const dntOk = wantDnt
+        ? dntKeys.length === 1 && details.requestHeaders[dntKeys[0]] === '1'
+        : dntKeys.length === 0;
+      const langOk = !wantLang
+        || (langKeys.length === 1 && details.requestHeaders[langKeys[0]] === wantLang);
+      if (dntOk && langOk) return callback({});
       const headers: Record<string, string> = { ...details.requestHeaders };
-      for (const key of existing) delete headers[key];
+      for (const key of dntKeys) delete headers[key];
       if (wantDnt) headers['DNT'] = '1';
+      if (wantLang) {
+        for (const key of langKeys) delete headers[key];
+        headers['Accept-Language'] = wantLang;
+      }
       return callback({ requestHeaders: headers });
     } catch {
       return callback({});

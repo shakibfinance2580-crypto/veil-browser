@@ -37,6 +37,14 @@ const api: VeilApi = {
   openExternal: (url) => ipcRenderer.invoke('veil:openExternal', url),
   setChromeHeight: (px) => ipcRenderer.invoke('veil:setChromeHeight', px),
   newWindow: () => ipcRenderer.invoke('veil:newWindow'),
+  batchCreateProfiles: (count, prefix, group) =>
+    ipcRenderer.invoke('veil:batchCreateProfiles', count, prefix, group),
+  duplicateProfile: (id) => ipcRenderer.invoke('veil:duplicateProfile', id),
+  exportCookies: (profileId) => ipcRenderer.invoke('veil:exportCookies', profileId),
+  importCookies: (profileId, json) => ipcRenderer.invoke('veil:importCookies', profileId, json),
+  setApiServer: (enabled) => ipcRenderer.invoke('veil:setApiServer', enabled),
+  regenerateFingerprint: (profileId) =>
+    ipcRenderer.invoke('veil:regenerateFingerprint', profileId),
 };
 
 // Main sends this when the user presses Ctrl/Cmd+L (the shortcut is captured

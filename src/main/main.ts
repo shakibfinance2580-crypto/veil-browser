@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { randomFingerprint } from '../core/fingerprint';
 import { canCreateProfile, EMBEDDED_PUBLIC_KEY_PEM, verifyLicense } from '../core/license';
 import { fingerprintGuardScript } from '../core/privacy';
 import { validateProxy } from '../core/proxy';
@@ -40,6 +41,7 @@ import {
 } from '../core/store';
 import { isSafeExternalUrl, normalizeInput } from '../core/url';
 import type {
+  ApiServerStatus,
   AppState,
   Entitlement,
   PrivacyConfig,
@@ -47,12 +49,15 @@ import type {
   ProxyConfig,
   TabState,
 } from '../shared/types';
+import { VeilApiServer } from './apiServer';
 import { DownloadManager } from './downloadManager';
 import { ProfileStore, type StoredProfile } from './profileStore';
 import {
   applyPrivacyToSession,
   applyProxyToSession,
+  effectiveUserAgent,
   forgetProfileSession,
+  injectFingerprint,
   testProxyConnection,
 } from './sessionManager';
 
@@ -213,7 +218,9 @@ const HOME_URL = 'about:blank';
 
 let store: ProfileStore;
 let downloadManager: DownloadManager;
+let apiServer: VeilApiServer | null = null;
 let defaultUserAgent = '';
+let updateAvailable: { version: string; url: string } | null = null;
 
 const windows = new Map<number, WindowRecord>();
 const tabs = new Map<string, TabRecord>();
@@ -245,7 +252,7 @@ function escapeHtml(s: string): string {
 /** store.save() that can never throw into a caller (disk-full safe). */
 function saveStore(): void {
   try {
-    saveStore();
+    store.save();
   } catch (err) {
     logError('store.save', err);
   }
@@ -540,7 +547,7 @@ function ensureSession(profile: StoredProfile): Session {
     blockedTrackers.set(profile.id, (blockedTrackers.get(profile.id) ?? 0) + 1);
     broadcastState();
   });
-  sess.setUserAgent(profile.privacy.userAgent || defaultUserAgent);
+  sess.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
   downloadManager.attach(sess, profile, downloadDirFor);
   if (!proxyApplied.has(profile.id)) {
     proxyApplied.add(profile.id);
@@ -625,6 +632,8 @@ function buildState(windowId?: number): AppState {
     },
     proxyStatus: Object.fromEntries(proxyStatus),
     blockedTrackers: Object.fromEntries(blockedTrackers),
+    apiServer: apiServerStatus(),
+    updateAvailable,
   };
 }
 
@@ -644,6 +653,90 @@ function broadcastState(): void {
   }, 50);
   if (typeof broadcastTimer === 'object' && 'unref' in broadcastTimer) {
     broadcastTimer.unref();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Update check (GitHub Releases)
+//
+// Published releases reach every installed copy: 5s after startup we ask
+// GitHub for the latest release and, if its tag is a newer semver than the
+// running app, surface a dismissible banner in the renderer linking to the
+// release page. Every failure (offline, rate-limited, malformed payload) is
+// silent — no banner, no error UI, nothing logged with user data.
+// ---------------------------------------------------------------------------
+
+/** Compare two semver-ish strings ("v1.2.3", "1.2", "1.2.3-beta.1").
+ *  Returns >0 if a is newer, <0 if b is newer, 0 if equal. A release
+ *  outranks a prerelease of the same core version; prerelease identifiers
+ *  compare dot-by-dot (numeric < alphanumeric, numeric numerically). */
+export function compareVersions(a: string, b: string): number {
+  const parse = (v: string): { core: number[]; pre: string[] } => {
+    const clean = v.trim().replace(/^v/i, '').split('+')[0];
+    const [corePart, ...preParts] = clean.split('-');
+    const core = corePart.split('.').map((n) => {
+      const num = Number.parseInt(n, 10);
+      return Number.isFinite(num) && num > 0 ? num : 0;
+    });
+    while (core.length < 3) core.push(0);
+    return { core, pre: preParts.join('-').split('.').filter(Boolean) };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1; // release > prerelease
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa.pre[i];
+    const y = pb.pre[i];
+    if (x === undefined) return -1; // shorter prerelease list is older
+    if (y === undefined) return 1;
+    const xn = /^\d+$/.test(x) ? Number(x) : null;
+    const yn = /^\d+$/.test(y) ? Number(y) : null;
+    if (xn !== null && yn !== null) {
+      if (xn !== yn) return xn - yn;
+    } else if (xn !== null) return -1; // numeric < alphanumeric
+    else if (yn !== null) return 1;
+    else if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+async function checkForUpdate(): Promise<void> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(
+        'https://api.github.com/repos/shakibfinance2580-crypto/veil-browser/releases/latest',
+        {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': `VeilBrowser/${app.getVersion()}`,
+            Accept: 'application/vnd.github+json',
+          },
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) return;
+    const data = (await res.json()) as { tag_name?: unknown; html_url?: unknown };
+    if (typeof data.tag_name !== 'string' || typeof data.html_url !== 'string') return;
+    const version = data.tag_name.trim().replace(/^v/i, '');
+    // Only ever link to our own release pages on github.com.
+    if (!/^https:\/\/github\.com\/shakibfinance2580-crypto\/veil-browser\//.test(data.html_url)) return;
+    if (compareVersions(version, app.getVersion()) > 0) {
+      updateAvailable = { version, url: data.html_url };
+      broadcastState();
+    }
+  } catch {
+    // Offline / DNS / timeout / bad JSON: silently no banner.
   }
 }
 
@@ -845,7 +938,7 @@ function createTab(
   };
   tabs.set(tab.id, tab);
   rec.win.contentView.addChildView(view);
-  if (profile.privacy.userAgent) view.webContents.setUserAgent(profile.privacy.userAgent);
+  view.webContents.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
 
   wireTabEvents(rec, tab);
   if (activate) selectTabInternal(rec, tab.id);
@@ -1052,6 +1145,10 @@ function wireTabEvents(rec: WindowRecord, tab: TabRecord): void {
   wc.on('dom-ready', () => {
     const profile = getProfile(tab.profileId);
     if (!profile) return;
+    // Fingerprint first (navigator/screen/timezone/canvas/webgl/audio),
+    // then the existing privacy guard; each script has its own idempotence
+    // guard, so re-injection in the same document is a no-op.
+    injectFingerprint(wc, profile);
     const seed = [...profile.id].reduce((h, c) => ((h * 31) ^ c.charCodeAt(0)) >>> 0, 2166136261);
     const script = fingerprintGuardScript(profile.privacy, seed);
     if (script) {
@@ -1358,12 +1455,10 @@ async function setPrivacyInternal(
   profile.privacy = patch.privacy;
   saveStore();
   const sess = ensureSession(profile);
-  sess.setUserAgent(profile.privacy.userAgent || defaultUserAgent);
+  sess.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
   for (const tab of tabs.values()) {
     if (tab.profileId === profileId) {
-      tab.view.webContents.setUserAgent(
-        profile.privacy.userAgent || defaultUserAgent,
-      );
+      tab.view.webContents.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
     }
   }
   // javascriptEnabled is a webPreferences flag, so tabs must be recreated.
@@ -1454,6 +1549,312 @@ async function deleteProfileInternal(
 }
 
 // ---------------------------------------------------------------------------
+// v0.3 AdsPower-style operations (batch/duplicate/cookies/fingerprint/API)
+// ---------------------------------------------------------------------------
+
+function touchProfile(profile: StoredProfile): void {
+  profile.lastOpenedAt = Date.now();
+  scheduleSave();
+}
+
+function startupUrlFor(profile: StoredProfile): string {
+  const url = profile.startupUrl?.trim();
+  return url && isAllowedNavigation(url) && url !== HOME_URL ? url : HOME_URL;
+}
+
+function createOneProfile(
+  name: string,
+  icon: string,
+  color: string,
+  group?: string,
+): StoredProfile {
+  const profile = createProfileRecord(name, icon, color, randomUUID(), Date.now()) as StoredProfile;
+  // Each new profile gets its own randomized fingerprint (AdsPower-style),
+  // not the neutral migration default.
+  profile.fingerprint = randomFingerprint();
+  if (group) profile.group = group;
+  store.data.profiles.push(profile);
+  ensureSession(profile);
+  return profile;
+}
+
+function batchCreateProfilesInternal(
+  count: unknown,
+  prefix: unknown,
+  group: unknown,
+): { ok: boolean; created?: number; error?: string } {
+  const wanted = typeof count === 'number' && Number.isFinite(count)
+    ? Math.max(1, Math.min(50, Math.floor(count)))
+    : 0;
+  if (!wanted) return { ok: false, created: 0, error: 'Count must be between 1 and 50.' };
+  const max = getEntitlement().maxProfiles;
+  const remaining = max - store.data.profiles.length;
+  if (remaining <= 0) {
+    return {
+      ok: false,
+      created: 0,
+      error: `Profile limit reached (${max} on your plan). Delete a profile or upgrade to Premium.`,
+    };
+  }
+  const base = isBoundedString(prefix, 60) && prefix.trim() ? prefix.trim() : 'Profile';
+  const cleanGroup = isBoundedString(group, 60) && group.trim() ? group.trim() : undefined;
+  const toCreate = Math.min(wanted, remaining);
+  // Numbering continues past existing "<prefix> N" names to avoid duplicates.
+  let next = 1;
+  const names = new Set(store.data.profiles.map((p) => p.name));
+  for (let i = 0; i < toCreate; i++) {
+    while (names.has(`${base} ${next}`)) next++;
+    const name = `${base} ${next++}`;
+    names.add(name);
+    createOneProfile(name, '●', '#6d5df6', cleanGroup);
+  }
+  saveStore();
+  broadcastState();
+  return toCreate < wanted
+    ? {
+        ok: true,
+        created: toCreate,
+        error: `Created ${toCreate} of ${wanted}: plan limit is ${max} profiles.`,
+      }
+    : { ok: true, created: toCreate };
+}
+
+function duplicateProfileInternal(id: unknown): { ok: boolean; id?: string; error?: string } {
+  if (!isValidId(id)) return { ok: false, error: 'Invalid profile id.' };
+  const source = getProfile(id);
+  if (!source) return { ok: false, error: 'Profile not found.' };
+  const check = canCreateProfile(store.data.profiles.length, getEntitlement());
+  if (!check.ok) return { ok: false, error: check.error };
+  // Settings/fingerprint/proxy config are copied; cookies, cache, history
+  // and logins are NOT — the copy starts with a fresh, empty partition.
+  const copy = JSON.parse(JSON.stringify(source)) as StoredProfile;
+  copy.id = randomUUID();
+  copy.name = `${source.name} copy`.slice(0, 80);
+  copy.createdAt = Date.now();
+  delete copy.lastOpenedAt;
+  delete copy.proxy.password; // plaintext never copied; encrypted passwordEnc is
+  if (copy.fingerprint) {
+    // Same fingerprint values, fresh noise seed so canvas/audio differ.
+    copy.fingerprint = { ...copy.fingerprint, seed: randomUUID() };
+  } else {
+    copy.fingerprint = randomFingerprint();
+  }
+  store.data.profiles.push(copy);
+  saveStore();
+  ensureSession(copy);
+  broadcastState();
+  return { ok: true, id: copy.id };
+}
+
+async function exportCookiesInternal(
+  profileId: unknown,
+): Promise<{ ok: boolean; json?: string; error?: string }> {
+  if (!isValidId(profileId) || !getProfile(profileId)) {
+    return { ok: false, error: 'Profile not found.' };
+  }
+  try {
+    const sess = session.fromPartition(partitionForProfile(profileId));
+    const cookies = await sess.cookies.get({});
+    const out = cookies.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      secure: c.secure,
+      httpOnly: c.httpOnly,
+      session: c.session,
+      expirationDate: c.expirationDate,
+      sameSite: c.sameSite,
+    }));
+    return { ok: true, json: JSON.stringify(out, null, 2) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Cookie export failed.' };
+  }
+}
+
+async function importCookiesInternal(
+  profileId: unknown,
+  json: unknown,
+): Promise<{ ok: boolean; imported?: number; error?: string }> {
+  if (!isValidId(profileId) || !getProfile(profileId)) {
+    return { ok: false, imported: 0, error: 'Profile not found.' };
+  }
+  if (!isBoundedString(json, 2 * 1024 * 1024)) {
+    return { ok: false, imported: 0, error: 'Cookie JSON is missing or too large (2 MB max).' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return { ok: false, imported: 0, error: 'Invalid JSON. Paste a cookie array exported from Veil.' };
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: false, imported: 0, error: 'Expected a JSON array of cookies.' };
+  }
+  const sess = session.fromPartition(partitionForProfile(profileId));
+  let imported = 0;
+  let skipped = 0;
+  for (const raw of parsed.slice(0, 5000)) {
+    try {
+      if (!raw || typeof raw !== 'object') { skipped++; continue; }
+      const c = raw as Record<string, unknown>;
+      const name = isBoundedString(c.name, 256) ? c.name : '';
+      const value = isBoundedString(c.value, 8192) ? c.value : null;
+      const domain = isBoundedString(c.domain, 253) ? c.domain.replace(/^\./, '') : '';
+      const pathValue = isBoundedString(c.path, 512) && c.path.startsWith('/') ? c.path : '/';
+      if (!name || value === null || !/^[A-Za-z0-9.-]+$/.test(domain)) { skipped++; continue; }
+      const secure = c.secure === true;
+      const sameSite = ['unspecified', 'no_restriction', 'lax', 'strict'].includes(String(c.sameSite))
+        ? (c.sameSite as 'unspecified' | 'no_restriction' | 'lax' | 'strict')
+        : undefined;
+      const expirationDate =
+        typeof c.expirationDate === 'number' && Number.isFinite(c.expirationDate)
+          && c.expirationDate > Date.now() / 1000
+          ? c.expirationDate
+          : undefined;
+      await sess.cookies.set({
+        url: `https://${domain}${pathValue}`,
+        name,
+        value,
+        domain: typeof c.domain === 'string' && c.domain.startsWith('.') ? c.domain : undefined,
+        path: pathValue,
+        secure,
+        httpOnly: c.httpOnly === true,
+        expirationDate,
+        sameSite,
+      });
+      imported++;
+    } catch {
+      skipped++;
+    }
+  }
+  broadcastState();
+  if (imported === 0 && parsed.length > 0) {
+    return { ok: false, imported: 0, error: `No cookies imported (${skipped} invalid entries).` };
+  }
+  return {
+    ok: true,
+    imported,
+    ...(skipped > 0 ? { error: `${skipped} invalid entries skipped.` } : {}),
+  };
+}
+
+function regenerateFingerprintInternal(profileId: unknown): void {
+  if (!isValidId(profileId)) return;
+  const profile = getProfile(profileId);
+  if (!profile) return;
+  profile.fingerprint = randomFingerprint();
+  saveStore();
+  ensureSession(profile);
+  // Reapply to open tabs: new UA now, reload so the injected script and
+  // Accept-Language take effect (a live page keeps its old values until then).
+  for (const tab of tabs.values()) {
+    if (tab.profileId !== profileId || tab.view.webContents.isDestroyed()) continue;
+    tab.view.webContents.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
+    if (tab.url && tab.url !== HOME_URL) tab.view.webContents.reload();
+  }
+  broadcastState();
+}
+
+// --- Local automation API ---------------------------------------------------
+
+function apiServerStatus(): ApiServerStatus {
+  const status = apiServer?.status();
+  return {
+    enabled: status?.enabled ?? false,
+    port: status?.port ?? 50325,
+    token: store ? store.apiToken : '',
+  };
+}
+
+function ensureApiServer(): VeilApiServer {
+  if (apiServer) return apiServer;
+  apiServer = new VeilApiServer(
+    {
+      listProfiles: async () =>
+        store.publicProfiles().map((p) => ({
+          id: p.id,
+          name: p.name,
+          group: p.group ?? 'Default',
+          tags: p.tags ?? [],
+          lastOpenedAt: p.lastOpenedAt ?? null,
+          proxy: { type: p.proxy.type, host: p.proxy.host, port: p.proxy.port },
+          fingerprint: p.fingerprint
+            ? {
+                platform: p.fingerprint.platform,
+                language: p.fingerprint.language,
+                timezone: p.fingerprint.timezone,
+              }
+            : null,
+        })),
+      createProfile: async ({ name, group }) => {
+        const check = canCreateProfile(store.data.profiles.length, getEntitlement());
+        if (!check.ok) return { ok: false, error: check.error };
+        const profile = createOneProfile(name, '●', '#6d5df6', group);
+        saveStore();
+        broadcastState();
+        return { ok: true, id: profile.id, name: profile.name, group: profile.group ?? 'Default' };
+      },
+      startProfile: async (id, url) => {
+        const profile = getProfile(id);
+        if (!profile) return { ok: false, error: 'Profile not found.' };
+        store.data.activeProfileId = id;
+        touchProfile(profile);
+        saveStore();
+        ensureSession(profile);
+        let rec = focusedWindowRecord();
+        if (!rec) {
+          createWindow(id);
+          rec = focusedWindowRecord();
+        }
+        if (!rec) return { ok: false, error: 'No window available.' };
+        if (rec.win.isMinimized()) rec.win.restore();
+        rec.win.focus();
+        const existing = [...tabs.values()]
+          .filter((t) => t.windowId === rec.win.id && t.profileId === id)
+          .pop();
+        const target = url && isAllowedNavigation(url) ? url : startupUrlFor(profile);
+        const tab = existing ?? createTab(rec, id, target);
+        if (existing) {
+          selectTabInternal(rec, existing.id);
+          if (url && isAllowedNavigation(url)) navigateTab(existing, url);
+        }
+        broadcastState();
+        return { ok: true, id, tabId: tab.id, url: tab.url };
+      },
+      stopProfile: async (id) => {
+        if (!getProfile(id)) return { ok: false, error: 'Profile not found.' };
+        const mine = [...tabs.values()].filter((t) => t.profileId === id);
+        for (const tab of mine) closeTabInternal(tab);
+        broadcastState();
+        return { ok: true, id, closedTabs: mine.length };
+      },
+      getCookies: async (id) => {
+        const result = await exportCookiesInternal(id);
+        if (!result.ok || !result.json) return { ok: false, error: result.error ?? 'Export failed.' };
+        return { ok: true, cookies: JSON.parse(result.json) as unknown };
+      },
+    },
+    () => store.apiToken,
+  );
+  return apiServer;
+}
+
+async function setApiServerInternal(enabled: boolean): Promise<ApiServerStatus> {
+  const server = ensureApiServer();
+  if (enabled) {
+    const result = await server.start();
+    store.setApiEnabled(result.ok);
+    if (!result.ok) logError('apiServer.start', new Error(result.error ?? 'start failed'));
+  } else {
+    await server.stop();
+    store.setApiEnabled(false);
+  }
+  broadcastState();
+  return apiServerStatus();
+}
+
+// ---------------------------------------------------------------------------
 // IPC handlers (channels per docs/CONTRACT.md / VeilApi)
 // ---------------------------------------------------------------------------
 
@@ -1468,6 +1869,10 @@ const IPC_FALLBACKS: Record<string, unknown> = {
   'veil:deleteProfile': { ok: false, error: 'Something went wrong deleting the profile.' },
   'veil:setProxy': { ok: false, message: 'Something went wrong saving the proxy.' },
   'veil:testProxy': { ok: false, message: 'Proxy test failed unexpectedly.' },
+  'veil:batchCreateProfiles': { ok: false, created: 0, error: 'Batch create failed unexpectedly.' },
+  'veil:duplicateProfile': { ok: false, error: 'Duplicate failed unexpectedly.' },
+  'veil:exportCookies': { ok: false, error: 'Cookie export failed unexpectedly.' },
+  'veil:importCookies': { ok: false, imported: 0, error: 'Cookie import failed unexpectedly.' },
   'veil:activateLicense': {
     tier: 'free', maxProfiles: 2, valid: false, reason: 'License check failed unexpectedly.',
   },
@@ -1567,16 +1972,12 @@ function registerIpc(): void {
     (_event, name: unknown, icon: unknown, color: unknown) => {
       const check = canCreateProfile(store.data.profiles.length, getEntitlement());
       if (!check.ok) return { ok: false, error: check.error };
-      const profile = createProfileRecord(
+      createOneProfile(
         isBoundedString(name, 200) && name.trim() ? name : 'Profile',
         isBoundedString(icon, 16) && icon.trim() ? icon : '●',
         isBoundedString(color, 32) && color.trim() ? color : '#6d5df6',
-        randomUUID(),
-        Date.now(),
-      ) as StoredProfile;
-      store.data.profiles.push(profile);
+      );
       saveStore();
-      ensureSession(profile);
       broadcastState();
       return { ok: true };
     },
@@ -1593,6 +1994,18 @@ function registerIpc(): void {
       if (clean.icon !== undefined) profile.icon = clean.icon;
       if (clean.color !== undefined) profile.color = clean.color;
       if ('downloadDir' in clean) profile.downloadDir = clean.downloadDir;
+      if (clean.group !== undefined) profile.group = clean.group;
+      if (clean.tags !== undefined) profile.tags = clean.tags;
+      if (clean.notes !== undefined) profile.notes = clean.notes;
+      if ('startupUrl' in clean) profile.startupUrl = clean.startupUrl;
+      if (clean.fingerprint !== undefined) {
+        profile.fingerprint = clean.fingerprint;
+        for (const tab of tabs.values()) {
+          if (tab.profileId === id && !tab.view.webContents.isDestroyed()) {
+            tab.view.webContents.setUserAgent(effectiveUserAgent(profile, defaultUserAgent));
+          }
+        }
+      }
       saveStore();
       if (clean.privacy) await setPrivacyInternal(id, clean.privacy);
       if (clean.proxy) await setProxyInternal(id, clean.proxy);
@@ -1612,13 +2025,14 @@ function registerIpc(): void {
     const rec = senderWindow(event) ?? focusedWindowRecord();
     if (!profile || !rec || !isValidId(id)) return;
     store.data.activeProfileId = id;
+    touchProfile(profile);
     saveStore();
     ensureSession(profile);
     const existing = [...tabs.values()]
       .filter((t) => t.windowId === rec.win.id && t.profileId === id)
       .pop();
     if (existing) selectTabInternal(rec, existing.id);
-    else createTab(rec, id, HOME_URL);
+    else createTab(rec, id, startupUrlFor(profile));
     broadcastState();
   });
 
@@ -1754,6 +2168,23 @@ function registerIpc(): void {
   safeHandle('veil:newWindow', () => {
     createWindow(store.data.activeProfileId);
   });
+
+  safeHandle('veil:batchCreateProfiles', (_event, count: unknown, prefix: unknown, group: unknown) =>
+    batchCreateProfilesInternal(count, prefix, group),
+  );
+  safeHandle('veil:duplicateProfile', (_event, id: unknown) => duplicateProfileInternal(id));
+  safeHandle('veil:exportCookies', (_event, profileId: unknown) =>
+    exportCookiesInternal(profileId),
+  );
+  safeHandle('veil:importCookies', (_event, profileId: unknown, json: unknown) =>
+    importCookiesInternal(profileId, json),
+  );
+  safeHandle('veil:setApiServer', (_event, enabled: unknown) =>
+    setApiServerInternal(enabled === true),
+  );
+  safeHandle('veil:regenerateFingerprint', (_event, profileId: unknown) => {
+    regenerateFingerprintInternal(profileId);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1830,7 +2261,13 @@ if (!gotLock) {
     registerIpc();
     buildMenu();
     createWindow(store.data.activeProfileId);
+    if (store.apiEnabled) {
+      void setApiServerInternal(true).catch((err) => logError('apiServer.autostart', err));
+    }
     broadcastState();
+    // Non-blocking update check shortly after startup.
+    const updateTimer = setTimeout(() => { void checkForUpdate(); }, 5000);
+    if (typeof updateTimer === 'object' && 'unref' in updateTimer) updateTimer.unref();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -1863,5 +2300,6 @@ if (!gotLock) {
       store.data.downloads = downloadManager.list().slice(0, 200);
     }
     if (store) flushSave();
+    if (apiServer) void apiServer.stop();
   });
 }
