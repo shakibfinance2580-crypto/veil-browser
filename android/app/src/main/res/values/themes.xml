@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Platform Material dark theme: no AppCompat dependency needed.
+         Compose Material3 draws the actual UI; this only styles the window chrome. -->
+    <style name="Theme.Veil" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/veil_bg</item>
+        <item name="android:statusBarColor">@color/veil_bg</item>
+        <item name="android:navigationBarColor">@color/veil_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">@color/veil_violet</item>
+        <item name="android:textColorPrimary">@color/veil_text</item>
+        <item name="android:textColorSecondary">@color/veil_text_muted</item>
+    </style>
+</resources>

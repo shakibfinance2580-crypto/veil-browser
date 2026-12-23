@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Veil palette (matches desktop dark theme) -->
+    <color name="veil_bg">#0B0E14</color>
+    <color name="veil_surface">#131826</color>
+    <color name="veil_surface_variant">#1B2233</color>
+    <color name="veil_violet">#6D5DF6</color>
+    <color name="veil_teal">#2DD4BF</color>
+    <color name="veil_text">#E8ECF4</color>
+    <color name="veil_text_muted">#9AA4B8</color>
+    <color name="veil_error">#F87171</color>
+    <color name="white">#FFFFFF</color>
+
+    <!-- Adaptive icon background: solid violet (adaptive icons cannot use gradients) -->
+    <color name="ic_launcher_background">#6D5DF6</color>
+</resources>
