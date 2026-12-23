@@ -30,10 +30,9 @@ Minimum Android version: 8.0 (API 26). Target: Android 15 (API 35).
 - **Downloads** — handed to the Android system DownloadManager and saved to
   `Downloads/Veil`.
 - **Premium license** — the same Ed25519-signed license keys as desktop
-  (Free: 2 profiles, Premium: 10). License verification uses the platform
-  Ed25519 implementation, which requires **Android 13 (API 33) or newer**.
-  On older Android versions a license cannot be verified and the app stays on
-  the Free tier.
+  (Free: 2 profiles, Premium: 10). Verification uses the platform Ed25519
+  on Android 13+, with a tested pure-Kotlin RFC 8032 fallback on older
+  versions (including Android 11).
 - **Dark/light theme** toggle.
 
 ## Installing the APK

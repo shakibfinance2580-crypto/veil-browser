@@ -5,7 +5,9 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.math.BigInteger
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
@@ -326,10 +328,6 @@ object License {
 
     fun verify(token: String?): Boolean {
         return try {
-            // java.security Ed25519 (KeyFactory/Signature) requires API 33+.
-            // On older Android premium cannot be verified, so stay free —
-            // never grant entitlement on an unverifiable token.
-            if (Build.VERSION.SDK_INT < 33) return false
             if (token.isNullOrBlank() || token.length > MAX_TOKEN_LENGTH) return false
             val trimmed = token.trim()
             val parts = trimmed.split(".")
@@ -344,12 +342,24 @@ object License {
             if (signatureBytes.size != 64) return false
 
             val keyBytes = Base64.getDecoder().decode(PUBLIC_KEY_DER_B64)
-            val publicKey = KeyFactory.getInstance("Ed25519")
-                .generatePublic(X509EncodedKeySpec(keyBytes))
-            val verifier = Signature.getInstance("Ed25519")
-            verifier.initVerify(publicKey)
-            verifier.update(parts[0].toByteArray(Charsets.US_ASCII))
-            if (!verifier.verify(signatureBytes)) return false
+            val message = parts[0].toByteArray(Charsets.US_ASCII)
+            // Platform Ed25519 needs API 33+; older phones (e.g. Android 11)
+            // use the pure-Kotlin RFC 8032 verifier below. Same result.
+            val signatureValid = if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    val publicKey = KeyFactory.getInstance("Ed25519")
+                        .generatePublic(X509EncodedKeySpec(keyBytes))
+                    val verifier = Signature.getInstance("Ed25519")
+                    verifier.initVerify(publicKey)
+                    verifier.update(message)
+                    verifier.verify(signatureBytes)
+                } catch (_: Exception) {
+                    Ed25519Pure.verify(keyBytes.copyOfRange(keyBytes.size - 32, keyBytes.size), message, signatureBytes)
+                }
+            } else {
+                Ed25519Pure.verify(keyBytes.copyOfRange(keyBytes.size - 32, keyBytes.size), message, signatureBytes)
+            }
+            if (!signatureValid) return false
 
             // Only now, after signature verification, trust payload fields.
             val now = System.currentTimeMillis()
@@ -370,6 +380,151 @@ object License {
         }
     }
 }
+
+// BEGIN Ed25519Pure (extracted verbatim for standalone verification tests)
+/**
+ * Pure-Kotlin Ed25519 verification (RFC 8032), for Android < 13 where
+ * java.security has no Ed25519. Verification only — no secret material,
+ * so constant-time behaviour is not required. Extended twisted-Edwards
+ * coordinates (a = -1) with BigInteger field arithmetic; SHA-512 from
+ * MessageDigest (available on every Android version). Never throws.
+ *
+ * Checks: S < L, canonical point encodings (y < p), points on curve,
+ * small-order rejection for A and R (cofactor multiplication), and the
+ * cofactorless equation [S]B == R + [k]A with k = SHA512(R||A||M) mod L.
+ */
+internal object Ed25519Pure {
+
+    private val P: BigInteger =
+        BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
+    private val L: BigInteger = BigInteger.ONE.shiftLeft(252)
+        .add(BigInteger("27742317777372353535851937790883648493"))
+    private val D: BigInteger = BigInteger.valueOf(-121665)
+        .multiply(BigInteger.valueOf(121666).modInverse(P)).mod(P)
+    private val I: BigInteger =
+        BigInteger.TWO.modPow(P.subtract(BigInteger.ONE).shiftRight(2), P)
+
+    /** Extended point (X, Y, Z, T) with x = X/Z, y = Y/Z, T = XY/Z. */
+    private class Pt(val x: BigInteger, val y: BigInteger, val z: BigInteger, val t: BigInteger)
+
+    private fun mod(v: BigInteger): BigInteger = v.mod(P)
+
+    private fun add(p1: Pt, p2: Pt): Pt {
+        val a = mod(p1.y.subtract(p1.x).multiply(p2.y.subtract(p2.x)))
+        val b = mod(p1.y.add(p1.x).multiply(p2.y.add(p2.x)))
+        val c = mod(BigInteger.TWO.multiply(D).multiply(p1.t).multiply(p2.t))
+        val d = mod(BigInteger.TWO.multiply(p1.z).multiply(p2.z))
+        val e = mod(b.subtract(a))
+        val f = mod(d.subtract(c))
+        val g = mod(d.add(c))
+        val h = mod(b.add(a))
+        return Pt(mod(e.multiply(f)), mod(g.multiply(h)), mod(f.multiply(g)), mod(e.multiply(h)))
+    }
+
+    private fun dbl(p1: Pt): Pt {
+        val a = mod(p1.x.multiply(p1.x))
+        val b = mod(p1.y.multiply(p1.y))
+        val c = mod(BigInteger.TWO.multiply(p1.z).multiply(p1.z))
+        val d = mod(a.negate())
+        val e = mod(p1.x.add(p1.y).multiply(p1.x.add(p1.y)).subtract(a).subtract(b))
+        val g = mod(d.add(b))
+        val f = mod(g.subtract(c))
+        val h = mod(d.subtract(b))
+        return Pt(mod(e.multiply(f)), mod(g.multiply(h)), mod(f.multiply(g)), mod(e.multiply(h)))
+    }
+
+    private fun identity(): Pt = Pt(BigInteger.ZERO, BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO)
+
+    private fun scalarMul(point: Pt, scalar: BigInteger): Pt {
+        var result = identity()
+        var addend = point
+        var k = scalar
+        while (k.signum() > 0) {
+            if (k.testBit(0)) result = add(result, addend)
+            addend = dbl(addend)
+            k = k.shiftRight(1)
+        }
+        return result
+    }
+
+    private fun pointsEqual(p1: Pt, p2: Pt): Boolean =
+        mod(p1.x.multiply(p2.z)).equals(mod(p2.x.multiply(p1.z))) &&
+            mod(p1.y.multiply(p2.z)).equals(mod(p2.y.multiply(p1.z)))
+
+    private fun isIdentity(p1: Pt): Boolean =
+        mod(p1.x).signum() == 0 && mod(p1.y.subtract(p1.z)).signum() == 0
+
+    /** x coordinate for a given y (sign chosen by caller), or null if none. */
+    private fun xRecover(y: BigInteger): BigInteger? {
+        val yy = mod(y.multiply(y))
+        val xx = mod(yy.subtract(BigInteger.ONE)
+            .multiply(mod(D.multiply(yy).add(BigInteger.ONE)).modInverse(P)))
+        var x = xx.modPow(P.add(BigInteger.valueOf(3)).shiftRight(3), P)
+        if (!mod(x.multiply(x)).equals(xx)) {
+            x = mod(x.multiply(I))
+            if (!mod(x.multiply(x)).equals(xx)) return null
+        }
+        return x
+    }
+
+    private fun basePoint(): Pt {
+        val by = mod(BigInteger.valueOf(4).multiply(BigInteger.valueOf(5).modInverse(P)))
+        var bx = xRecover(by) ?: return identity()
+        if (bx.testBit(0)) bx = P.subtract(bx) // base point x is even
+        return Pt(bx, by, BigInteger.ONE, mod(bx.multiply(by)))
+    }
+
+    private fun littleEndianToBigInteger(bytes: ByteArray): BigInteger {
+        var v = BigInteger.ZERO
+        for (i in bytes.indices.reversed()) {
+            v = v.shiftLeft(8).add(BigInteger.valueOf((bytes[i].toInt() and 0xFF).toLong()))
+        }
+        return v
+    }
+
+    /** Decode a 32-byte compressed point; null if non-canonical/off-curve. */
+    private fun decodePoint(bytes: ByteArray): Pt? {
+        if (bytes.size != 32) return null
+        val signX = (bytes[31].toInt() and 0x80) != 0
+        val yBytes = bytes.copyOf()
+        yBytes[31] = (yBytes[31].toInt() and 0x7F).toByte()
+        val y = littleEndianToBigInteger(yBytes)
+        if (y >= P) return null // non-canonical encoding
+        var x = xRecover(y) ?: return null
+        if (x.signum() == 0 && signX) return null // RFC 8032: invalid
+        if (x.testBit(0) != signX) x = P.subtract(x)
+        // On-curve check: -x^2 + y^2 == 1 + d x^2 y^2 (mod p)
+        val xx = mod(x.multiply(x))
+        val yy = mod(y.multiply(y))
+        if (!mod(yy.subtract(xx)).equals(mod(BigInteger.ONE.add(D.multiply(xx).multiply(yy))))) return null
+        return Pt(x, y, BigInteger.ONE, mod(x.multiply(y)))
+    }
+
+    fun verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
+        return try {
+            if (publicKey.size != 32 || signature.size != 64) return false
+            val rBytes = signature.copyOfRange(0, 32)
+            val s = littleEndianToBigInteger(signature.copyOfRange(32, 64))
+            if (s.signum() < 0 || s >= L) return false
+            val a = decodePoint(publicKey) ?: return false
+            val r = decodePoint(rBytes) ?: return false
+            // Reject small-order A/R (identity after cofactor multiplication).
+            if (isIdentity(scalarMul(a, BigInteger.valueOf(8)))) return false
+            if (isIdentity(scalarMul(r, BigInteger.valueOf(8)))) return false
+            val digest = MessageDigest.getInstance("SHA-512")
+            digest.update(rBytes)
+            digest.update(publicKey)
+            digest.update(message)
+            val k = littleEndianToBigInteger(digest.digest()).mod(L)
+            val left = scalarMul(basePoint(), s)
+            val right = add(r, scalarMul(a, k))
+            pointsEqual(left, right)
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+// END Ed25519Pure
 
 private const val SEARCH_BASE = "https://duckduckgo.com/?q="
 
